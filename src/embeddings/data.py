@@ -24,7 +24,9 @@ from typing import Callable
 
 import torch
 from torch.utils.data import Dataset
+from torchvision import transforms
 import random
+from PIL import Image
 
 # (ruta de la imagen, nombre de su identidad)
 Item = tuple[Path, str]
@@ -164,16 +166,22 @@ class IdentityImageDataset(Dataset):
         transform: Callable,
         grayscale: bool = True,
     ):
-        raise NotImplementedError(
-            "IdentityImageDataset: esta clase la implementan ustedes. "
-            "Lean su docstring y la sección «Qué implementan» del README."
-        )
+        self.paths = [str(path) for path, _ in items]
+        self.identities = [identity for _, identity in items]
+        names = sorted(set(self.identities))
+        class_of = {name: k for k, name in enumerate(names)}
+        self.labels = [class_of[name] for name in self.identities]
+        self.num_classes = len(names)
+        self.transform = transform
+        self.mode = "L" if grayscale else "RGB"
 
     def __len__(self) -> int:
-        raise NotImplementedError
+        return len(self.paths)
 
     def __getitem__(self, i: int) -> tuple[torch.Tensor, int]:
-        raise NotImplementedError
+        with Image.open(self.paths[i]) as image:
+            image = image.convert(self.mode)
+        return self.transform(image), self.labels[i]
 
 
 def build_transforms(
@@ -196,7 +204,28 @@ def build_transforms(
     conviene normalizar con la media y la desviación estándar de ImageNet:
     `mean=[0.485, 0.456, 0.406]`, `std=[0.229, 0.224, 0.225]`.
     """
-    raise NotImplementedError(
-        "build_transforms: esta función la implementan ustedes. "
-        "Lean su docstring y la sección «Qué implementan» del README."
-    )
+    resize = transforms.Resize((image_size, image_size))
+    to_tensor = transforms.ToTensor()
+
+    if grayscale:
+        # Para símbolos: rotar, mover y escalar un poco no cambia el símbolo
+        train_tf = transforms.Compose([
+            resize,
+            transforms.RandomAffine(degrees=10, translate=(0.05, 0.05), scale=(0.9, 1.1)),
+            to_tensor,
+        ])
+        eval_tf = transforms.Compose([resize, to_tensor])
+        return train_tf, eval_tf
+
+    # Para otras imágenes
+    # Normalización de ImageNet
+    normalize = transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
+    train_tf = transforms.Compose([
+        transforms.RandomResizedCrop(image_size, scale=(0.7, 1.0)),
+        transforms.RandomHorizontalFlip(),
+        transforms.ColorJitter(brightness=0.2, contrast=0.2, saturation=0.2),
+        to_tensor,
+        normalize,
+    ])
+    eval_tf = transforms.Compose([resize, to_tensor, normalize])
+    return train_tf, eval_tf
