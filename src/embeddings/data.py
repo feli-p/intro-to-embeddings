@@ -24,6 +24,7 @@ from typing import Callable
 
 import torch
 from torch.utils.data import Dataset
+import random
 
 # (ruta de la imagen, nombre de su identidad)
 Item = tuple[Path, str]
@@ -86,10 +87,54 @@ def make_open_set_split(
 
     Devuelve un `Split` con cuatro listas de `(ruta, identidad)`.
     """
-    raise NotImplementedError(
-        "make_open_set_split: esta función la implementan ustedes. "
-        "Lean su docstring y la sección «Qué implementan» del README."
-    )
+    rng = random.Random(seed)
+
+    # 1. Inventario
+    images_by_id = {}
+    for folder in sorted(p for p in Path(root).iterdir() if p.is_dir()):
+        images = sorted(
+            p for p in folder.iterdir()
+            if p.suffix.lower() in IMAGE_EXTENSIONS
+        )
+        # 2. Descartar identidades con menos de min_images imágenes
+        if len(images) >= min_images:
+            images_by_id[folder.name] = images
+    identities = list(images_by_id)
+
+    # 3. Elegir identidades
+    if test_ids is not None:
+        test_set = {str(name) for name in test_ids}
+    else:
+        shuffled = identities.copy()
+        rng.shuffle(shuffled)
+        test_set = set(shuffled[:round(test_frac * len(identities))])
+    train_ids = [name for name in identities if name not in test_set]
+
+    # 4. Armar gallery y query
+    gallery, query = [], []
+    for name in identities:
+        if name not in test_set:
+            continue
+        images = images_by_id[name].copy()
+        rng.shuffle(images)
+        n_gallery = min(max(round(gallery_frac * len(images)), 1), len(images) - 1)
+        gallery += [(path, name) for path in images[:n_gallery]]
+        query += [(path, name) for path in images[n_gallery:]]
+
+    # 5. Grupo de validación
+    val_rng = random.Random(seed + 1)
+    train, val = [], []
+    for name in train_ids:
+        images = images_by_id[name].copy()
+        n_val = 0
+        if val_frac > 0 and len(images) >= 3:
+            # al menos 1 a validación y al menos 2 se quedan en train
+            n_val = min(max(round(val_frac * len(images)), 1), len(images) - 2)
+            val_rng.shuffle(images)
+        val += [(path, name) for path in images[:n_val]]
+        train += [(path, name) for path in images[n_val:]]
+
+    return Split(train=train, val=val, gallery=gallery, query=query)
 
 
 class IdentityImageDataset(Dataset):
