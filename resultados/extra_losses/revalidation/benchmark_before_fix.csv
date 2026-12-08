@@ -1,0 +1,7 @@
+dataset,method,batch_size,embedding_dim,n_classes,cpu_threads,seed,forward_us,forward_backward_us,iqr_us,speedup
+synthetic,arcface,64,64,160,1,0,293.21,888.87,409.08,1.000
+synthetic,arcface_no_acos,64,64,160,1,0,285.79,940.96,104.23,0.945
+synthetic,cosface,64,64,160,1,0,203.04,562.77,60.17,1.579
+omniglot,arcface,64,64,964,1,0,618.09,3710.58,773.96,1.000
+omniglot,arcface_no_acos,64,64,964,1,0,986.18,4096.87,726.88,0.906
+omniglot,cosface,64,64,964,1,0,503.01,1616.93,186.09,2.295
