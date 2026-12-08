@@ -1,4 +1,4 @@
-"""Loop de entrenamiento: datos → modelo → ArcFace → evaluación por época."""
+"""Loop de entrenamiento: datos → modelo → pérdida → evaluación por época."""
 
 import csv
 import json
@@ -18,7 +18,7 @@ from tqdm import tqdm
 from .config import Config
 from .data import IdentityImageDataset, build_transforms, make_open_set_split
 from .evaluate import embed_all, evaluate
-from .losses import ArcFace
+from .losses import ArcFace, ArcFaceNoAcos, CosFace, TripletLoss
 from .models import EmbeddingModel
 
 
@@ -55,6 +55,21 @@ def validate(model, criterion, dataset, labels: torch.Tensor, device) -> tuple[f
 def _describe(name: str, items: list) -> str:
     n_ids = len({identity for _, identity in items})
     return f"{name:<8} {n_ids:>6} identidades · {len(items):>7} imágenes"
+
+
+def _build_criterion(cfg: Config, num_classes: int, device: torch.device):
+    loss_name = getattr(cfg, "loss", "arcface")
+    if loss_name == "arcface":
+        return ArcFace(cfg.embedding_dim, num_classes, s=cfg.arcface_s, m=cfg.arcface_m).to(device)
+    if loss_name == "arcface_no_acos":
+        return ArcFaceNoAcos(cfg.embedding_dim, num_classes, s=cfg.arcface_s, m=cfg.arcface_m).to(device)
+    if loss_name == "cosface":
+        cosface_m = getattr(cfg, "cosface_m", cfg.arcface_m)
+        return CosFace(cfg.embedding_dim, num_classes, s=cfg.arcface_s, m=cosface_m).to(device)
+    if loss_name == "triplet":
+        margin = getattr(cfg, "triplet_margin", getattr(cfg, "margin", 0.2))
+        return TripletLoss(margin=margin).to(device)
+    raise ValueError(f"Pérdida no soportada: {loss_name!r}")
 
 
 def train(cfg: Config) -> dict[str, float]:
@@ -117,25 +132,20 @@ def train(cfg: Config) -> dict[str, float]:
         in_channels=1 if cfg.grayscale else 3,
     ).to(device)
     # una fila de W por identidad de ENTRENAMIENTO; se descarta al terminar
-    criterion = ArcFace(
-        cfg.embedding_dim,
-        train_ds.num_classes,
-        s=cfg.arcface_s,
-        m=cfg.arcface_m,
-    ).to(device)
+    criterion = _build_criterion(cfg, train_ds.num_classes, device)
 
-    # los centros de clase de ArcFace también se entrenan: si se quedan fuera del
-    # optimizador, W se congela en su inicialización y el modelo aprende contra
-    # centros al azar
+    # los centros de clase de ArcFace/ArcFaceNoAcos/CosFace también se entrenan;
+    # en pérdidas sin parámetros propios (como TripletLoss), criterion.parameters() está vacío
     params = list(model.parameters()) + list(criterion.parameters())
     optimizer = torch.optim.AdamW(params, lr=cfg.lr, weight_decay=cfg.weight_decay)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=cfg.epochs * len(loader))
 
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    run_dir = Path(cfg.out_dir) / f"{Path(cfg.data_root).name}_{cfg.backbone}_{stamp}"
+    loss_name = getattr(cfg, "loss", "arcface")
+    run_dir = Path(cfg.out_dir) / f"{Path(cfg.data_root).name}_{cfg.backbone}_{loss_name}_{stamp}"
     run_dir.mkdir(parents=True)
     (run_dir / "config.yaml").write_text(yaml.safe_dump(asdict(cfg), allow_unicode=True, sort_keys=False))
-    print(f"\ndevice {device} · {cfg.epochs} épocas · {len(loader)} pasos por época · salida en {run_dir}\n")
+    print(f"\ndevice {device} · loss {loss_name} · {cfg.epochs} épocas · {len(loader)} pasos por época · salida en {run_dir}\n")
 
     best_key, best_epoch = None, None
     with open(run_dir / "metrics.csv", "w", newline="") as f:
@@ -154,12 +164,12 @@ def train(cfg: Config) -> dict[str, float]:
                 total += loss.item()
 
             row = {"epoch": epoch, "loss": total / len(loader)}
-            if val_ds:
+            if val_ds and hasattr(criterion, "W"):
                 row["val_loss"], row["val_acc"] = validate(model, criterion, val_ds, val_labels, device)
                 # empates de exactitud (frecuentes cuando satura): gana la menor pérdida
                 key = (row["val_acc"], -row["val_loss"])
             else:
-                # sin validación no hay con qué elegir: se queda la última época
+                # sin validación (o sin centros W) no hay con qué elegir: se queda la última época
                 key = (epoch,)
             row["lr"] = scheduler.get_last_lr()[0]
             row["seconds"] = round(time.time() - start, 1)
@@ -170,13 +180,13 @@ def train(cfg: Config) -> dict[str, float]:
             f.flush()
 
             line = f"época {epoch:>3}  loss {row['loss']:.3f}"
-            if val_ds:
+            if "val_loss" in row:
                 line += f"  val_loss {row['val_loss']:.3f}  val_acc {row['val_acc']:.3f}"
             print(f"{line}  ({row['seconds']}s)")
 
             if best_key is None or key > best_key:
                 best_key, best_epoch = key, epoch
-                # solo el modelo: el head de ArcFace ya no sirve después de entrenar
+                # solo el modelo: el head ya no sirve después de entrenar
                 torch.save({"model": model.state_dict(), "config": asdict(cfg)}, run_dir / "best.pt")
 
     # prueba se mide una sola vez, con la época que eligió validación. Medirla en
@@ -184,7 +194,7 @@ def train(cfg: Config) -> dict[str, float]:
     model.load_state_dict(torch.load(run_dir / "best.pt", map_location=device)["model"])
     metrics = evaluate(model, gallery_ds, query_ds, device)
     (run_dir / "test.json").write_text(json.dumps({"epoch": best_epoch, **metrics}, indent=2))
-    chosen_by = "validación" if val_ds else "última época"
+    chosen_by = "validación" if (val_ds and hasattr(criterion, "W")) else "última época"
     print(
         f"\nmejor época {best_epoch} ({chosen_by}) · prueba, evaluada una sola vez:  "
         f"R@1 {metrics['recall@1']:.3f}  R@5 {metrics['recall@5']:.3f}  "
