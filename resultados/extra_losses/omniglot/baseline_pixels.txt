@@ -1,0 +1,1 @@
+píxeles crudos · omniglot  R@1 0.256  R@5 0.446  mAP 0.073  TAR@FAR=1e-2 0.179
