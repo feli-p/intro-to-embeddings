@@ -50,8 +50,10 @@ class ArcFaceNoAcos(nn.Module):
     def forward(self, z: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
         cos = F.linear(z, F.normalize(self.W, dim=1)).clamp(-1 + 1e-7, 1 - 1e-7)
         sin = torch.sqrt((1.0 - cos.pow(2)).clamp(min=1e-12))
+        # Preservar la equivalencia de ArcFace cuando theta + m <= pi.
+        # Aplicar la corrección monótona solo cuando theta + m > pi.
         cos_theta_m = torch.where(
-            cos > self.th,
+            cos >= self.th,
             cos * self.cos_m - sin * self.sin_m,
             cos - self.mm,
         )
